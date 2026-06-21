@@ -26,6 +26,13 @@ use crate::x509::{
     set_extension_once,
 };
 
+/// X.509 certificate version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum X509Version {
+    V1,
+    V3,
+}
+
 /// A parsed X509 certificate.
 pub struct Cert<'a> {
     pub(crate) serial: untrusted::Input<'a>,
@@ -47,6 +54,8 @@ pub struct Cert<'a> {
     pub(crate) crl_distribution_points: Option<untrusted::Input<'a>>,
     pub(crate) scts: Option<untrusted::Input<'a>>,
 
+    pub(crate) version: X509Version,
+
     der: CertificateDer<'a>,
 }
 
@@ -60,6 +69,19 @@ impl<'a> Cert<'a> {
     }
 
     fn from_input(
+        cert_der: untrusted::Input<'a>,
+        ext_policy: UnknownExtensionPolicy,
+    ) -> Result<Self, Error> {
+        Self::from_v3_input(cert_der, ext_policy).or_else(|err| {
+            if err == Error::UnsupportedCertVersion {
+                Self::from_v1_input(cert_der)
+            } else {
+                Err(err)
+            }
+        })
+    }
+
+    fn from_v3_input(
         cert_der: untrusted::Input<'a>,
         ext_policy: UnknownExtensionPolicy,
     ) -> Result<Self, Error> {
@@ -117,6 +139,8 @@ impl<'a> Cert<'a> {
                     crl_distribution_points: None,
                     scts: None,
 
+                    version: X509Version::V3,
+
                     der: CertificateDer::from(cert_der.as_slice_less_safe()),
                 };
 
@@ -173,6 +197,65 @@ impl<'a> Cert<'a> {
                 }
 
                 Ok(cert)
+            },
+        )
+    }
+
+    fn from_v1_input(cert_der: untrusted::Input<'a>) -> Result<Self, Error> {
+        let (tbs, signed_data) =
+            cert_der.read_all(Error::TrailingData(DerTypeId::Certificate), |cert_der| {
+                der::nested(
+                    cert_der,
+                    Tag::Sequence,
+                    Error::TrailingData(DerTypeId::SignedData),
+                    |der| {
+                        // limited to SEQUENCEs of size 2^16 or less.
+                        SignedData::from_der(der, der::TWO_BYTE_DER_SIZE)
+                    },
+                )
+            })?;
+
+        tbs.read_all(
+            Error::TrailingData(DerTypeId::CertificateTbsCertificate),
+            |tbs| {
+                // v1 certificates do not have a version field.
+                let serial = lenient_certificate_serial_number(tbs)?;
+
+                let signature = der::expect_tag(tbs, Tag::Sequence)?;
+                if !public_values_eq(signature, signed_data.algorithm) {
+                    return Err(Error::SignatureAlgorithmMismatch);
+                }
+
+                let issuer = der::expect_tag(tbs, Tag::Sequence)?;
+                let validity = der::expect_tag(tbs, Tag::Sequence)?;
+                let subject = der::expect_tag(tbs, Tag::Sequence)?;
+                let spki = der::expect_tag(tbs, Tag::Sequence)?;
+
+                // v1 certificates do not have issuerUniqueID, subjectUniqueID, or extensions.
+                if !tbs.at_end() {
+                    return Err(Error::TrailingData(DerTypeId::CertificateTbsCertificate));
+                }
+
+                Ok(Cert {
+                    signed_data,
+                    serial,
+                    issuer,
+                    validity,
+                    subject,
+                    spki,
+
+                    basic_constraints: None,
+                    key_usage: None,
+                    eku: None,
+                    name_constraints: None,
+                    subject_alt_name: None,
+                    crl_distribution_points: None,
+                    scts: None,
+
+                    version: X509Version::V1,
+
+                    der: CertificateDer::from(cert_der.as_slice_less_safe()),
+                })
             },
         )
     }

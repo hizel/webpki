@@ -21,7 +21,7 @@ use core::ops::ControlFlow;
 use pki_types::SubjectPublicKeyInfoDer;
 use pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
 
-use crate::cert::Cert;
+use crate::cert::{Cert, X509Version};
 use crate::crl::RevocationOptions;
 use crate::der::{self, FromDer};
 use crate::end_entity::EndEntityCert;
@@ -425,7 +425,7 @@ fn check_issuer_independent_properties(
     cert.validity
         .read_all(Error::BadDer, |value| check_validity(value, time))?;
     untrusted::read_all_optional(cert.basic_constraints, Error::BadDer, |value| {
-        check_basic_constraints(value, role, sub_ca_count)
+        check_basic_constraints(value, role, sub_ca_count, cert.version)
     })?;
     untrusted::read_all_optional(cert.eku, Error::BadDer, |input| check_eku(input, eku))?;
 
@@ -504,6 +504,7 @@ fn check_basic_constraints(
     input: Option<&mut untrusted::Reader<'_>>,
     role: Role,
     sub_ca_count: usize,
+    version: X509Version,
 ) -> Result<(), Error> {
     let (is_ca, path_len_constraint) = match input {
         Some(input) => {
@@ -521,7 +522,15 @@ fn check_basic_constraints(
 
             (is_ca, path_len_constraint)
         }
-        None => (false, None),
+        None => {
+            // v1 certificates do not have a BasicConstraints extension. When
+            // used as an intermediate CA, treat them as a CA with no path
+            // length constraint.
+            match (role, version) {
+                (Role::Issuer, X509Version::V1) => (true, None),
+                _ => (false, None),
+            }
+        }
     };
 
     match (role, is_ca, path_len_constraint) {
@@ -1327,6 +1336,27 @@ mod tests {
         assert!(matches!(
             verify_chain(trust_anchors, intermediates, ee_cert, None, None),
             Err(ControlFlow::Continue(Error::IssuerNotCertSigner))
+        ));
+    }
+
+    #[test]
+    fn v3_intermediate_without_basic_constraints_rejected() {
+        // A v3 intermediate without BasicConstraints must still be rejected as a CA.
+        let trust_anchor = make_issuer("Trust Anchor");
+        let trust_anchors = &[anchor_from_trusted_cert(trust_anchor.der()).unwrap()];
+
+        let mut params = issuer_params("Intermediate");
+        params.is_ca = rcgen::IsCa::NoCa;
+        let key = KeyPair::generate_for(test_utils::RCGEN_SIGNATURE_ALG).unwrap();
+        let intermediate = CertifiedIssuer::signed_by(params, key, &trust_anchor).unwrap();
+        let intermediates = &[intermediate.der().clone()];
+
+        let ee = make_end_entity(&intermediate);
+        let ee_cert = &EndEntityCert::try_from(ee.cert.der()).unwrap();
+
+        assert!(matches!(
+            verify_chain(trust_anchors, intermediates, ee_cert, None, None),
+            Err(ControlFlow::Continue(Error::EndEntityUsedAsCa))
         ));
     }
 
